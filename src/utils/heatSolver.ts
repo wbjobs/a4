@@ -1,6 +1,17 @@
 import { GPU } from 'gpu.js';
 import type { SimulationConfig } from '../../shared/types';
 
+interface StepKernel {
+  (
+    temperature: Float32Array,
+    Q: Float32Array,
+    nx: number, ny: number, nz: number,
+    dx: number, dy: number, dz: number,
+    alpha: number, dt: number
+  ): { toArray(): number[] };
+  destroy(): void;
+}
+
 export interface SolverResult {
   temperature: Float32Array;
   minTemp: number;
@@ -117,7 +128,7 @@ export class HeatConductionSolver {
   private temperatureCurrent: Float32Array;
   private temperatureNext: Float32Array;
 
-  private stepKernel: any;
+  private stepKernel: StepKernel | null;
   private isGPUMode: boolean = true;
   private currentSourceExpression: string;
   private currentSourceAmplitude: number;
@@ -239,7 +250,7 @@ export class HeatConductionSolver {
         output: [nx * ny * nz],
         pipeline: true,
         precision: 'single',
-      });
+      }) as unknown as StepKernel;
 
       this.isGPUMode = true;
     } catch (error) {
@@ -319,7 +330,7 @@ export class HeatConductionSolver {
       try {
         const Q = this.computeSourceField(currentTime);
 
-        const resultTex = this.stepKernel(
+        const resultTex = (this.stepKernel as unknown as (...args: unknown[]) => { toArray(): number[] })(
           this.temperatureCurrent,
           Q,
           this.nx,
@@ -399,6 +410,10 @@ export class HeatConductionSolver {
     this.currentSourceAmplitude = amplitude;
   }
 
+  public getSourceFunction(): SourceFunction {
+    return this.sourceFn;
+  }
+
   public updateConfig(config: Partial<SimulationConfig>): void {
     const needsReinit = config.gridSize &&
       (config.gridSize.x !== this.nx || config.gridSize.y !== this.ny || config.gridSize.z !== this.nz);
@@ -442,7 +457,7 @@ export class HeatConductionSolver {
   public destroy(): void {
     if (this.stepKernel) {
       try {
-        this.stepKernel.destroy();
+        (this.stepKernel as unknown as { destroy: () => void }).destroy();
       } catch {
         // ignore
       }

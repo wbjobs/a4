@@ -2,6 +2,7 @@ import { useEffect, useCallback } from 'react';
 import { History, Play, Trash2, Clock, Thermometer } from 'lucide-react';
 import { useSimulationStore } from '../store/simulationStore';
 import { api } from '../services/api';
+import { HeatConductionSolver } from '../utils/heatSolver';
 import type { SimulationRecord } from '../../shared/types';
 import { cn } from '../lib/utils';
 
@@ -144,7 +145,6 @@ export default function HistoryBar() {
       solver.destroy();
     }
 
-    const { HeatConductionSolver } = require('../utils/heatSolver');
     const newSolver = new HeatConductionSolver(record.config);
     setSolver(newSolver);
   }, [setConfig, setCurrentRecordId, resetSimulation, solver, setSolver]);

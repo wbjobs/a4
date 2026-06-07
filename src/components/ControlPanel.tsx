@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { Play, Pause, RotateCcw, Settings, Thermometer, Zap, Grid3X3, Clock, Check, X, AlertCircle } from 'lucide-react';
+import { Play, Pause, RotateCcw, Settings, Thermometer, Zap, Grid3X3, Clock, Check, X, AlertCircle, Layers, Database, Save } from 'lucide-react';
 import { useSimulationStore } from '../store/simulationStore';
 import { api } from '../services/api';
 import { ALLOWED_FUNCTIONS, type SimulationConfig } from '../../shared/types';
@@ -55,6 +55,8 @@ export default function ControlPanel() {
   const {
     config,
     state,
+    amr,
+    checkpoint,
     setConfig,
     functionValidation,
     setFunctionValidation,
@@ -63,14 +65,17 @@ export default function ControlPanel() {
     resetSimulation,
     stepSimulation,
     solver,
-    setSolver,
     addHistoryRecord,
     setCurrentRecordId,
+    setAMREnabled,
+    saveCheckpoint,
+    setAutoSaveEnabled,
+    setAutoSaveInterval,
   } = useSimulationStore();
 
   const [sourceFunction, setSourceFunction] = useState(config.sourceFunction);
   const [simulationSpeed, setSimulationSpeed] = useState(1);
-  const [expandedSection, setExpandedSection] = useState<'physics' | 'grid' | 'source' | 'visual'>('source');
+  const [expandedSection, setExpandedSection] = useState<'physics' | 'grid' | 'source' | 'visual' | 'advanced' | null>('source');
   const debounceTimer = useRef<ReturnType<typeof setTimeout>>();
 
   const validateFunction = useCallback(async (expr: string) => {
@@ -195,7 +200,7 @@ export default function ControlPanel() {
     resetSimulation();
   };
 
-  const handleConfigChange = (key: keyof SimulationConfig, value: any) => {
+  const handleConfigChange = <K extends keyof SimulationConfig>(key: K, value: SimulationConfig[K]) => {
     setConfig({ [key]: value });
     if (solver) {
       solver.updateConfig({ [key]: value });
@@ -368,6 +373,114 @@ export default function ControlPanel() {
         </div>
       ),
     },
+    {
+      id: 'advanced' as const,
+      title: '高级设置',
+      icon: <Settings size={14} />,
+      content: (
+        <div className="space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-2 text-xs text-slate-300 font-mono">
+                <Layers size={12} className="text-purple-400" />
+                自适应网格细化 (AMR)
+              </label>
+              <button
+                onClick={() => setAMREnabled(!amr.enabled)}
+                className={cn(
+                  "relative w-11 h-6 rounded-full transition-colors duration-300",
+                  amr.enabled ? "bg-purple-500" : "bg-slate-600"
+                )}
+              >
+                <div
+                  className={cn(
+                    "absolute top-1 w-4 h-4 bg-white rounded-full transition-transform duration-300 shadow-lg",
+                    amr.enabled ? "translate-x-6" : "translate-x-1"
+                  )}
+                />
+              </button>
+            </div>
+            {amr.enabled && (
+              <div className="text-[10px] text-slate-400 bg-purple-900/20 p-2 rounded-lg font-mono">
+                <div>已细化块数: <span className="text-purple-400">{amr.refinedBlocks.length}</span></div>
+                <div>网格调整次数: <span className="text-purple-400">{amr.gridAdaptationCount}</span></div>
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-slate-700/50 pt-4">
+            <div className="flex items-center justify-between mb-3">
+              <label className="flex items-center gap-2 text-xs text-slate-300 font-mono">
+                <Database size={12} className="text-green-400" />
+                自动保存检查点
+              </label>
+              <button
+                onClick={() => setAutoSaveEnabled(!checkpoint.isAutoSaveEnabled)}
+                className={cn(
+                  "relative w-11 h-6 rounded-full transition-colors duration-300",
+                  checkpoint.isAutoSaveEnabled ? "bg-green-500" : "bg-slate-600"
+                )}
+              >
+                <div
+                  className={cn(
+                    "absolute top-1 w-4 h-4 bg-white rounded-full transition-transform duration-300 shadow-lg",
+                    checkpoint.isAutoSaveEnabled ? "translate-x-6" : "translate-x-1"
+                  )}
+                />
+              </button>
+            </div>
+
+            {checkpoint.isAutoSaveEnabled && (
+              <div className="space-y-2">
+                <div>
+                  <label className="text-[10px] text-slate-400 font-mono">保存间隔 (步)</label>
+                  <input
+                    type="range"
+                    min={10}
+                    max={500}
+                    step={10}
+                    value={checkpoint.autoSaveInterval}
+                    onChange={(e) => setAutoSaveInterval(parseInt(e.target.value))}
+                    className="w-full h-1.5 bg-slate-700/50 rounded-full appearance-none cursor-pointer
+                               [&::-webkit-slider-thumb]:appearance-none
+                               [&::-webkit-slider-thumb]:w-3
+                               [&::-webkit-slider-thumb]:h-3
+                               [&::-webkit-slider-thumb]:rounded-full
+                               [&::-webkit-slider-thumb]:bg-green-400
+                               [&::-webkit-slider-thumb]:cursor-pointer"
+                  />
+                  <div className="text-[10px] text-green-400 font-mono text-right">
+                    每 {checkpoint.autoSaveInterval} 步
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {checkpoint.lastSavedAt && (
+              <div className="text-[10px] text-slate-400 bg-green-900/20 p-2 rounded-lg font-mono mt-2">
+                上次保存: {new Date(checkpoint.lastSavedAt).toLocaleTimeString()}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-slate-700/50 pt-4">
+            <button
+              onClick={saveCheckpoint}
+              disabled={!state.temperatureField}
+              className={cn(
+                "w-full flex items-center justify-center gap-2 py-2 px-4 rounded-lg text-sm font-bold transition-all",
+                state.temperatureField
+                  ? "bg-gradient-to-r from-cyan-500/20 to-blue-500/20 border border-cyan-500/50 text-cyan-300 hover:from-cyan-500/30 hover:to-blue-500/30"
+                  : "bg-slate-700/50 border border-slate-600 text-slate-500 cursor-not-allowed"
+              )}
+            >
+              <Save size={14} />
+              手动保存检查点
+            </button>
+          </div>
+        </div>
+      ),
+    },
   ];
 
   return (
@@ -440,7 +553,7 @@ export default function ControlPanel() {
             className="bg-slate-800/40 rounded-xl border border-slate-700/50 overflow-hidden"
           >
             <button
-              onClick={() => setExpandedSection(expandedSection === section.id ? null as any : section.id)}
+              onClick={() => setExpandedSection(expandedSection === section.id ? null : section.id)}
               className="w-full flex items-center justify-between p-3 hover:bg-slate-700/30 transition-colors"
             >
               <span className="flex items-center gap-2 text-sm font-medium text-slate-200">
