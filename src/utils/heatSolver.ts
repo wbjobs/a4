@@ -10,6 +10,45 @@ export interface SolverResult {
 
 export interface SourceFunction {
   evaluate: (x: number, y: number, z: number, t: number) => number;
+  expression: string;
+  amplitude: number;
+}
+
+function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  const s = max === 0 ? 0 : d / max;
+  const v = max;
+
+  if (d !== 0) {
+    switch (max) {
+      case r: h = ((g - b) / d + (g < b ? 6 : 0)) / 6; break;
+      case g: h = ((b - r) / d + 2) / 6; break;
+      case b: h = ((r - g) / d + 4) / 6; break;
+    }
+  }
+
+  return [h, s, v];
+}
+
+function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
+  const i = Math.floor(h * 6);
+  const f = h * 6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+
+  switch (i % 6) {
+    case 0: return [v, t, p];
+    case 1: return [q, v, p];
+    case 2: return [p, v, t];
+    case 3: return [p, q, v];
+    case 4: return [t, p, v];
+    case 5: return [v, p, q];
+    default: return [v, t, p];
+  }
 }
 
 export function createSourceFunction(expression: string, amplitude: number): SourceFunction {
@@ -40,6 +79,8 @@ export function createSourceFunction(expression: string, amplitude: number): Sou
   try {
     const fn = new Function('x', 'y', 'z', 't', `return ${amplitude} * (${safeExpression});`);
     return {
+      expression,
+      amplitude,
       evaluate: (x: number, y: number, z: number, t: number) => {
         try {
           return Number(fn(x, y, z, t)) || 0;
@@ -50,6 +91,8 @@ export function createSourceFunction(expression: string, amplitude: number): Sou
     };
   } catch {
     return {
+      expression,
+      amplitude,
       evaluate: () => 0,
     };
   }
@@ -69,12 +112,18 @@ export class HeatConductionSolver {
 
   private alpha: number;
   private dt: number;
+  private dtStable: number;
 
   private temperatureCurrent: Float32Array;
   private temperatureNext: Float32Array;
 
   private stepKernel: any;
   private isGPUMode: boolean = true;
+  private currentSourceExpression: string;
+  private currentSourceAmplitude: number;
+
+  public cflNumber: number = 0;
+  public actualDt: number = 0;
 
   constructor(config: SimulationConfig) {
     this.gpu = new GPU();
@@ -91,13 +140,46 @@ export class HeatConductionSolver {
 
     this.alpha = config.thermalConductivity / (config.density * config.specificHeat);
     this.dt = config.timeStep;
+    this.dtStable = this.computeStableDt();
 
     const size = this.nx * this.ny * this.nz;
     this.temperatureCurrent = new Float32Array(size);
     this.temperatureNext = new Float32Array(size);
 
+    this.currentSourceExpression = config.sourceFunction;
+    this.currentSourceAmplitude = config.sourceAmplitude;
+
     this.initializeTemperature();
     this.createKernels();
+  }
+
+  public computeStableDt(): number {
+    const { alpha, dx, dy, dz } = this;
+    const stabilityLimit = 0.5;
+    const denominator = alpha * (1 / (dx * dx) + 1 / (dy * dy) + 1 / (dz * dz));
+    return denominator > 0 ? stabilityLimit / denominator : 1e-6;
+  }
+
+  public getCFLNumber(dt?: number): number {
+    const { alpha, dx, dy, dz } = this;
+    const currentDt = dt ?? this.dt;
+    return alpha * currentDt * (1 / (dx * dx) + 1 / (dy * dy) + 1 / (dz * dz));
+  }
+
+  public getAdjustedDt(): number {
+    this.dtStable = this.computeStableDt();
+    const cfl = this.getCFLNumber(this.dt);
+    
+    if (cfl > 0.5) {
+      const adjustedDt = Math.min(this.dt, this.dtStable * 0.8);
+      this.cflNumber = this.getCFLNumber(adjustedDt);
+      this.actualDt = adjustedDt;
+      return adjustedDt;
+    }
+    
+    this.cflNumber = cfl;
+    this.actualDt = this.dt;
+    return this.dt;
   }
 
   private initializeTemperature(): void {
@@ -110,14 +192,15 @@ export class HeatConductionSolver {
 
   private createKernels(): void {
     try {
-      const { nx, ny, nz, dx, dy, dz, alpha, dt } = this;
+      const { nx, ny, nz } = this;
 
       this.gpu.addFunction(function idx(i: number, j: number, k: number, ny: number, nz: number): number {
         return i * ny * nz + j * nz + k;
       });
 
-      const kernel = this.gpu.createKernel(function(
+      this.stepKernel = this.gpu.createKernel(function(
         T: Float32Array,
+        Q: Float32Array,
         nx: number,
         ny: number,
         nz: number,
@@ -125,9 +208,7 @@ export class HeatConductionSolver {
         dy: number,
         dz: number,
         alpha: number,
-        dt: number,
-        sourceAmplitude: number,
-        currentTime: number
+        dt: number
       ): number {
         const i = Math.floor(this.thread.x / (ny * nz));
         const j = Math.floor((this.thread.x % (ny * nz)) / nz);
@@ -136,10 +217,6 @@ export class HeatConductionSolver {
         if (i === 0 || i === nx - 1 || j === 0 || j === ny - 1 || k === 0 || k === nz - 1) {
           return 25.0;
         }
-
-        const x = i / (nx - 1);
-        const y = j / (ny - 1);
-        const z = k / (nz - 1);
 
         const T_ijk = T[this.thread.x];
         const T_ip1 = T[this.thread.x + ny * nz];
@@ -153,17 +230,17 @@ export class HeatConductionSolver {
         const d2Tdy2 = (T_jp1 - 2 * T_ijk + T_jm1) / (dy * dy);
         const d2Tdz2 = (T_kp1 - 2 * T_ijk + T_km1) / (dz * dz);
 
-        const r2 = (x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5) + (z - 0.5) * (z - 0.5);
-        const source = sourceAmplitude * Math.exp(-r2 / 0.05) * Math.exp(-currentTime);
-
-        return T_ijk + dt * (alpha * (d2Tdx2 + d2Tdy2 + d2Tdz2) + source);
+        const Q_ijk = Q[this.thread.x];
+        const laplacian = d2Tdx2 + d2Tdy2 + d2Tdz2;
+        const result = T_ijk + dt * (alpha * laplacian + Q_ijk);
+        
+        return Math.max(-1000, Math.min(10000, result));
       }, {
-        output: [this.nx * this.ny * this.nz],
+        output: [nx * ny * nz],
         pipeline: true,
         precision: 'single',
       });
 
-      this.stepKernel = kernel;
       this.isGPUMode = true;
     } catch (error) {
       console.warn('GPU kernel creation failed, falling back to CPU mode:', error);
@@ -171,8 +248,30 @@ export class HeatConductionSolver {
     }
   }
 
-  private stepCPU(currentTime: number): void {
-    const { nx, ny, nz, dx, dy, dz, alpha, dt } = this;
+  private computeSourceField(currentTime: number): Float32Array {
+    const { nx, ny, nz } = this;
+    const Q = new Float32Array(nx * ny * nz);
+    
+    for (let i = 0; i < nx; i++) {
+      for (let j = 0; j < ny; j++) {
+        for (let k = 0; k < nz; k++) {
+          const idx = i * ny * nz + j * nz + k;
+          const x = i / (nx - 1);
+          const y = j / (ny - 1);
+          const z = k / (nz - 1);
+          Q[idx] = this.sourceFn.evaluate(x, y, z, currentTime);
+        }
+      }
+    }
+    
+    return Q;
+  }
+
+  private stepCPU(currentTime: number, useDt?: number): void {
+    const { nx, ny, nz, dx, dy, dz, alpha } = this;
+    const dt = useDt ?? this.dt;
+
+    const Q = this.computeSourceField(currentTime);
 
     for (let i = 0; i < nx; i++) {
       for (let j = 0; j < ny; j++) {
@@ -188,10 +287,6 @@ export class HeatConductionSolver {
             continue;
           }
 
-          const x = i / (nx - 1);
-          const y = j / (ny - 1);
-          const z = k / (nz - 1);
-
           const T_ijk = this.temperatureCurrent[idx];
           const T_ip1 = this.temperatureCurrent[idx + ny * nz];
           const T_im1 = this.temperatureCurrent[idx - ny * nz];
@@ -204,9 +299,10 @@ export class HeatConductionSolver {
           const d2Tdy2 = (T_jp1 - 2 * T_ijk + T_jm1) / (dy * dy);
           const d2Tdz2 = (T_kp1 - 2 * T_ijk + T_km1) / (dz * dz);
 
-          const source = this.sourceFn.evaluate(x, y, z, currentTime);
-
-          this.temperatureNext[idx] = T_ijk + dt * (alpha * (d2Tdx2 + d2Tdy2 + d2Tdz2) + source);
+          const Q_ijk = Q[idx];
+          const result = T_ijk + dt * (alpha * (d2Tdx2 + d2Tdy2 + d2Tdz2) + Q_ijk);
+          
+          this.temperatureNext[idx] = Math.max(-1000, Math.min(10000, result));
         }
       }
     }
@@ -217,10 +313,15 @@ export class HeatConductionSolver {
   }
 
   public step(currentTime: number): SolverResult {
+    const adjustedDt = this.getAdjustedDt();
+
     if (this.isGPUMode && this.stepKernel) {
       try {
+        const Q = this.computeSourceField(currentTime);
+
         const resultTex = this.stepKernel(
           this.temperatureCurrent,
+          Q,
           this.nx,
           this.ny,
           this.nz,
@@ -228,9 +329,7 @@ export class HeatConductionSolver {
           this.dy,
           this.dz,
           this.alpha,
-          this.dt,
-          this.config.sourceAmplitude,
-          currentTime
+          adjustedDt
         );
 
         const resultArr = new Float32Array(resultTex.toArray());
@@ -241,10 +340,10 @@ export class HeatConductionSolver {
       } catch (error) {
         console.warn('GPU step failed, falling back to CPU:', error);
         this.isGPUMode = false;
-        this.stepCPU(currentTime);
+        this.stepCPU(currentTime, adjustedDt);
       }
     } else {
-      this.stepCPU(currentTime);
+      this.stepCPU(currentTime, adjustedDt);
     }
 
     return this.getStatistics();
@@ -296,6 +395,8 @@ export class HeatConductionSolver {
     this.config.sourceFunction = expression;
     this.config.sourceAmplitude = amplitude;
     this.sourceFn = createSourceFunction(expression, amplitude);
+    this.currentSourceExpression = expression;
+    this.currentSourceAmplitude = amplitude;
   }
 
   public updateConfig(config: Partial<SimulationConfig>): void {
@@ -329,6 +430,8 @@ export class HeatConductionSolver {
 
     if (config.sourceFunction !== undefined || config.sourceAmplitude !== undefined) {
       this.sourceFn = createSourceFunction(this.config.sourceFunction, this.config.sourceAmplitude);
+      this.currentSourceExpression = this.config.sourceFunction;
+      this.currentSourceAmplitude = this.config.sourceAmplitude;
     }
   }
 
@@ -359,7 +462,7 @@ export function temperatureToColor(
   colormap: [number, number, number][]
 ): [number, number, number] {
   if (maxTemp <= minTemp) {
-    return colormap[0];
+    return colormap[colormap.length - 1];
   }
 
   const normalized = Math.max(0, Math.min(1, (temp - minTemp) / (maxTemp - minTemp)));
@@ -371,9 +474,22 @@ export function temperatureToColor(
   const c1 = colormap[lower];
   const c2 = colormap[upper];
 
-  return [
-    c1[0] + (c2[0] - c1[0]) * t,
-    c1[1] + (c2[1] - c1[1]) * t,
-    c1[2] + (c2[2] - c1[2]) * t,
-  ];
+  const [h1, s1, v1] = rgbToHsv(c1[0], c1[1], c1[2]);
+  const [h2, s2, v2] = rgbToHsv(c2[0], c2[1], c2[2]);
+
+  let h: number;
+  if (Math.abs(h2 - h1) > 0.5) {
+    if (h1 > h2) {
+      h = (h1 + (h2 + 1 - h1) * t) % 1;
+    } else {
+      h = (h1 + 1 + (h2 - (h1 + 1)) * t) % 1;
+    }
+  } else {
+    h = h1 + (h2 - h1) * t;
+  }
+
+  const s = s1 + (s2 - s1) * t;
+  const v = v1 + (v2 - v1) * t;
+
+  return hsvToRgb(h, s, v);
 }
